@@ -15,7 +15,7 @@ import math
 
 
 
-VERSAO_ATUAL = "v1.1.8"  # # 🚀 Novidades na Atualização - Gerenciador de Investimentos |  | Nesta versão, adicionamos na janela de Objetivo o cálculo do resgate médio, desvio padrão e limite superior (média + 2 desvios com distribuição t-Student para poucos dados). |  | --- | *Mantenha sempre seu aplicativo atualizado para aproveitar a melhor experiência no acompanhamento de seus sonhos e investimentos!*
+VERSAO_ATUAL = "v1.1.8"  # # 🚀 Novidades na Atualização - Gerenciador de Investimentos |  | Nesta versão, adicionamos na janela de Objetivo o cálculo do resgate médio e desvio padrão em 12 meses e o limite superior (média + 2 desvios com distribuição t-Student para poucos dados). |  | --- | *Mantenha sempre seu aplicativo atualizado para aproveitar a melhor experiência no acompanhamento de seus sonhos e investimentos!*
 USUARIO_REPO = "flavioescunha/Projetos_e_Aplicacoes"
 
 ctk.set_appearance_mode("System")
@@ -140,12 +140,29 @@ def t_student_ppf(p, df):
     return (lo + hi) / 2.0
 
 
-def calcular_estatisticas_resgates(movimentos, min_amostras=3, limite_normal=30):
-    """Calcula média, desvio padrão e limite (média + 2 desvios) dos resgates usando t-Student ou Normal."""
-    resgates = []
+def calcular_estatisticas_resgates(
+    movimentos,
+    data_inicio_str="",
+    min_meses=3,
+    limite_normal=30,
+    data_referencia=None,
+):
+    """Calcula média, desvio padrão e limite (média + 2 desvios) projetados para 12 meses a partir do histórico mensal."""
+    totais_por_mes = {}
+    primeiro_mov_dt = None
+    n_resgates = 0
+
     for mov in movimentos:
         if len(mov) < 3:
             continue
+        try:
+            dt = datetime.strptime(str(mov[0]).strip(), "%d/%m/%Y")
+        except (ValueError, TypeError):
+            continue
+
+        if primeiro_mov_dt is None or dt < primeiro_mov_dt:
+            primeiro_mov_dt = dt
+
         tipo_desc = str(mov[1]).lower()
         if "resgate" not in tipo_desc:
             continue
@@ -153,39 +170,79 @@ def calcular_estatisticas_resgates(movimentos, min_amostras=3, limite_normal=30)
             valor = abs(float(mov[2]))
         except (ValueError, TypeError):
             continue
+
         if valor > 0:
-            resgates.append(valor)
+            chave = (dt.year, dt.month)
+            totais_por_mes[chave] = totais_por_mes.get(chave, 0.0) + valor
+            n_resgates += 1
 
-    n = len(resgates)
-    if n < min_amostras:
-        return {"suficiente": False, "n": n, "min_amostras": min_amostras}
+    if n_resgates == 0:
+        return {"suficiente": False, "n_meses": 0, "n_resgates": 0, "min_meses": min_meses}
 
-    media = sum(resgates) / n
-    variancia = sum((x - media) ** 2 for x in resgates) / (n - 1)
-    desvio_padrao = math.sqrt(variancia)
+    dt_inicio = None
+    if data_inicio_str and str(data_inicio_str).strip():
+        try:
+            dt_inicio = datetime.strptime(str(data_inicio_str).strip(), "%d/%m/%Y")
+        except (ValueError, TypeError):
+            dt_inicio = None
+    if dt_inicio is None:
+        dt_inicio = primeiro_mov_dt
+
+    primeiro_resgate_mes = min(totais_por_mes.keys())
+    mes_inicio = min((dt_inicio.year, dt_inicio.month), primeiro_resgate_mes)
+
+    ref_dt = data_referencia or datetime.now()
+    ultimo_resgate_mes = max(totais_por_mes.keys())
+    mes_final = max((ref_dt.year, ref_dt.month), ultimo_resgate_mes)
+
+    n_meses = (mes_final[0] - mes_inicio[0]) * 12 + (mes_final[1] - mes_inicio[1]) + 1
+    if n_meses < min_meses:
+        return {
+            "suficiente": False,
+            "n_meses": n_meses,
+            "n_resgates": n_resgates,
+            "min_meses": min_meses,
+        }
+
+    valores_mensais = []
+    ano, mes = mes_inicio
+    for _ in range(n_meses):
+        valores_mensais.append(totais_por_mes.get((ano, mes), 0.0))
+        mes += 1
+        if mes > 12:
+            mes = 1
+            ano += 1
+
+    media_mensal = sum(valores_mensais) / n_meses
+    variancia_mensal = sum((x - media_mensal) ** 2 for x in valores_mensais) / (n_meses - 1)
+    desvio_mensal = math.sqrt(variancia_mensal)
+
+    media_12m = 12.0 * media_mensal
+    desvio_12m = math.sqrt(12.0) * desvio_mensal
 
     # Probabilidade unilateral equivalente a +2 desvios na Normal (~0.97724987)
     p_2sigma = 0.5 * (1.0 + math.erf(2.0 / math.sqrt(2.0)))
 
-    if n < limite_normal:
-        df = n - 1
-        t_crit = t_student_ppf(p_2sigma, df)
-        fator_k = t_crit * math.sqrt(1.0 + 1.0 / n)
+    if n_meses < limite_normal:
+        fator_k = t_student_ppf(p_2sigma, n_meses - 1)
         distribuicao = "t-Student"
     else:
         fator_k = 2.0
         distribuicao = "Normal"
 
-    limite_superior = media + fator_k * desvio_padrao
+    limite_12m = media_12m + fator_k * desvio_12m
     return {
         "suficiente": True,
-        "n": n,
-        "min_amostras": min_amostras,
-        "media": media,
-        "desvio_padrao": desvio_padrao,
+        "n_meses": n_meses,
+        "n_resgates": n_resgates,
+        "min_meses": min_meses,
+        "media_mensal": media_mensal,
+        "desvio_mensal": desvio_mensal,
+        "media_12m": media_12m,
+        "desvio_12m": desvio_12m,
         "fator_k": fator_k,
         "distribuicao": distribuicao,
-        "limite_superior": limite_superior,
+        "limite_12m": limite_12m,
     }
 
 class AppInvest(ctk.CTk):
@@ -1749,26 +1806,31 @@ class AppInvest(ctk.CTk):
         def atualizar_estatisticas_resgate(nome_obj=None):
             nome_alvo = nome_obj or nome_preenchido
             movimentos = self.dados.get("objetivos", {}).get(nome_alvo, {}).get("movimentos", []) if nome_alvo else []
-            stats = calcular_estatisticas_resgates(movimentos)
+            inicio_str = ent_inicio.get().strip()
+            stats = calcular_estatisticas_resgates(movimentos, data_inicio_str=inicio_str)
             if stats["suficiente"]:
-                media_str = self.formatar_moeda(stats["media"])
-                dp_str = self.formatar_moeda(stats["desvio_padrao"])
-                lim_str = self.formatar_moeda(stats["limite_superior"])
+                media_str = self.formatar_moeda(stats["media_12m"])
+                dp_str = self.formatar_moeda(stats["desvio_12m"])
+                lim_str = self.formatar_moeda(stats["limite_12m"])
                 k_str = f"{stats['fator_k']:.2f}".replace(".", ",")
+                simbolo = "t" if stats["distribuicao"] == "t-Student" else "z"
                 texto = (
-                    f"Resgate médio: {media_str} | DP: {dp_str} (n={stats['n']})\n"
-                    f"Média + 2σ ({stats['distribuicao']}, k={k_str}): {lim_str}"
+                    f"Resgate 12m: {media_str} | DP 12m: {dp_str} ({stats['n_meses']}m)\n"
+                    f"Média + 2σ ({stats['distribuicao']}, {simbolo}={k_str}): {lim_str}"
                 )
                 lbl_stats_resgate.configure(text=texto, text_color="#3498DB")
                 lbl_stats_resgate.grid(row=2, column=1, padx=10, pady=(0, 5), sticky="w")
-            elif stats["n"] > 0:
+            elif stats["n_resgates"] > 0:
                 lbl_stats_resgate.configure(
-                    text=f"Estatística de resgates: {stats['n']}/{stats['min_amostras']} resgates (dados insuficientes)",
+                    text=f"Estatística 12m: {stats['n_meses']}/{stats['min_meses']} meses de histórico (dados insuficientes)",
                     text_color="gray",
                 )
                 lbl_stats_resgate.grid(row=2, column=1, padx=10, pady=(0, 5), sticky="w")
             else:
                 lbl_stats_resgate.grid_remove()
+
+        ent_inicio.bind("<KeyRelease>", lambda e: atualizar_estatisticas_resgate(), add="+")
+        ent_inicio.bind("<FocusOut>", lambda e: atualizar_estatisticas_resgate(), add="+")
 
         # --- CARREGAR DADOS DO BANCO ---
         if nome_preenchido in self.dados["objetivos"]:
