@@ -11,10 +11,11 @@ from datetime import datetime, timedelta
 import requests
 import webbrowser
 import threading
+import math
 
 
 
-VERSAO_ATUAL = "v1.1.7"  # # 🚀 Novidades na Atualização - Gerenciador de Investimentos |  | Nesta versão, implementamos a memória persistente para as dimensões das janelas de objetivo e aplicações! |  | --- | *Mantenha sempre seu aplicativo atualizado para aproveitar a melhor experiência no acompanhamento de seus sonhos e investimentos!*
+VERSAO_ATUAL = "v1.1.8"  # # 🚀 Novidades na Atualização - Gerenciador de Investimentos |  | Nesta versão, adicionamos na janela de Objetivo o cálculo do resgate médio, desvio padrão e limite superior (média + 2 desvios com distribuição t-Student para poucos dados). |  | --- | *Mantenha sempre seu aplicativo atualizado para aproveitar a melhor experiência no acompanhamento de seus sonhos e investimentos!*
 USUARIO_REPO = "flavioescunha/Projetos_e_Aplicacoes"
 
 ctk.set_appearance_mode("System")
@@ -63,6 +64,129 @@ def verificar_atualizacoes(janela_pai=None):
     except Exception as e:
         # Se o usuário estiver sem internet ou der erro, o programa apenas ignora em silêncio
         pass
+
+
+def _betacf(a, b, x):
+    """Fração contínua de Lentz para a função beta incompleta regularizada."""
+    maxit = 200
+    eps = 3e-12
+    fpmin = 1e-30
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, maxit + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc_reg(a, b, x):
+    """Função beta incompleta regularizada I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_student_cdf(t, df):
+    """Função de distribuição acumulada (CDF) da distribuição t-Student."""
+    x = df / (df + t * t)
+    ib = _betainc_reg(df / 2.0, 0.5, x)
+    return 1.0 - 0.5 * ib if t >= 0 else 0.5 * ib
+
+
+def t_student_ppf(p, df):
+    """Quantil (inversa da CDF) da distribuição t-Student para 0.5 < p < 1.0."""
+    lo, hi = 0.0, 100.0
+    while t_student_cdf(hi, df) < p:
+        hi *= 2.0
+    for _ in range(100):
+        mid = (lo + hi) / 2.0
+        if t_student_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def calcular_estatisticas_resgates(movimentos, min_amostras=3, limite_normal=30):
+    """Calcula média, desvio padrão e limite (média + 2 desvios) dos resgates usando t-Student ou Normal."""
+    resgates = []
+    for mov in movimentos:
+        if len(mov) < 3:
+            continue
+        tipo_desc = str(mov[1]).lower()
+        if "resgate" not in tipo_desc:
+            continue
+        try:
+            valor = abs(float(mov[2]))
+        except (ValueError, TypeError):
+            continue
+        if valor > 0:
+            resgates.append(valor)
+
+    n = len(resgates)
+    if n < min_amostras:
+        return {"suficiente": False, "n": n, "min_amostras": min_amostras}
+
+    media = sum(resgates) / n
+    variancia = sum((x - media) ** 2 for x in resgates) / (n - 1)
+    desvio_padrao = math.sqrt(variancia)
+
+    # Probabilidade unilateral equivalente a +2 desvios na Normal (~0.97724987)
+    p_2sigma = 0.5 * (1.0 + math.erf(2.0 / math.sqrt(2.0)))
+
+    if n < limite_normal:
+        df = n - 1
+        t_crit = t_student_ppf(p_2sigma, df)
+        fator_k = t_crit * math.sqrt(1.0 + 1.0 / n)
+        distribuicao = "t-Student"
+    else:
+        fator_k = 2.0
+        distribuicao = "Normal"
+
+    limite_superior = media + fator_k * desvio_padrao
+    return {
+        "suficiente": True,
+        "n": n,
+        "min_amostras": min_amostras,
+        "media": media,
+        "desvio_padrao": desvio_padrao,
+        "fator_k": fator_k,
+        "distribuicao": distribuicao,
+        "limite_superior": limite_superior,
+    }
 
 class AppInvest(ctk.CTk):
     def __init__(self):
@@ -1466,19 +1590,30 @@ class AppInvest(ctk.CTk):
         ent_meta.grid(row=1, column=1, padx=10, pady=5, sticky="w")
         self.configurar_entrada_moeda(ent_meta)
 
+        lbl_stats_resgate = ctk.CTkLabel(
+            frame_info,
+            text="",
+            font=("Roboto", 11),
+            text_color="#3498DB",
+            justify="left",
+            anchor="w",
+            wraplength=380,
+        )
+        lbl_stats_resgate.grid(row=2, column=1, padx=10, pady=(0, 5), sticky="w")
+
         # --- Datas de Início e Fim com Calendários ---
-        ctk.CTkLabel(frame_info, text="Data Início (DD/MM/AAAA):").grid(row=2, column=0, padx=10, pady=(10,0), sticky="w")
+        ctk.CTkLabel(frame_info, text="Data Início (DD/MM/AAAA):").grid(row=3, column=0, padx=10, pady=(10,0), sticky="w")
         frame_inicio = ctk.CTkFrame(frame_info, fg_color="transparent")
-        frame_inicio.grid(row=3, column=0, padx=10, pady=5, sticky="w")
+        frame_inicio.grid(row=4, column=0, padx=10, pady=5, sticky="w")
         ent_inicio = ctk.CTkEntry(frame_inicio, width=130)
         ent_inicio.insert(0, datetime.now().strftime("%d/%m/%Y"))
         ent_inicio.pack(side="left", padx=(0,2))
         self.configurar_entrada_data(ent_inicio)
         self.criar_datepicker(frame_inicio, ent_inicio).pack(side="left")
 
-        ctk.CTkLabel(frame_info, text="Data Fim (DD/MM/AAAA):").grid(row=2, column=1, padx=10, pady=(10,0), sticky="w")
+        ctk.CTkLabel(frame_info, text="Data Fim (DD/MM/AAAA):").grid(row=3, column=1, padx=10, pady=(10,0), sticky="w")
         frame_fim = ctk.CTkFrame(frame_info, fg_color="transparent")
-        frame_fim.grid(row=3, column=1, padx=10, pady=5, sticky="w")
+        frame_fim.grid(row=4, column=1, padx=10, pady=5, sticky="w")
         ent_fim = ctk.CTkEntry(frame_fim, width=130)
         ent_fim.insert(0, datetime.now().strftime("%d/%m/%Y"))
         ent_fim.pack(side="left", padx=(0,2))
@@ -1486,18 +1621,18 @@ class AppInvest(ctk.CTk):
         self.criar_datepicker(frame_fim, ent_fim).pack(side="left")
 
         # --- NOVA SEÇÃO: OUTROS ATIVOS DINÂMICOS ---
-        ctk.CTkLabel(frame_info, text="Outros Ativos Vinculados (Ex: FGTS, Previdência Privada):", font=("Roboto", 12, "bold")).grid(row=4, column=0, columnspan=2, padx=10, pady=(15,0), sticky="w")
+        ctk.CTkLabel(frame_info, text="Outros Ativos Vinculados (Ex: FGTS, Previdência Privada):", font=("Roboto", 12, "bold")).grid(row=5, column=0, columnspan=2, padx=10, pady=(15,0), sticky="w")
         
         # --- TRUQUE PARA FORÇAR ALTURA DO SCROLL ---
         frame_wrapper_ativos = ctk.CTkFrame(frame_info, height=45, fg_color="transparent")
-        frame_wrapper_ativos.grid(row=5, column=0, columnspan=2, padx=10, pady=(5, 0), sticky="ew")
+        frame_wrapper_ativos.grid(row=6, column=0, columnspan=2, padx=10, pady=(5, 0), sticky="ew")
         frame_wrapper_ativos.pack_propagate(False) 
         
         frame_ativos_scroll = ctk.CTkScrollableFrame(frame_wrapper_ativos, fg_color="#2b2b2b")
         frame_ativos_scroll.pack(fill="both", expand=True)
         
         lbl_total_ativos = ctk.CTkLabel(frame_info, text="Total Outros Ativos: R$ 0,00", font=("Roboto", 13, "bold"), text_color="#2ECC71")
-        lbl_total_ativos.grid(row=6, column=0, columnspan=2, padx=10, pady=(5, 10), sticky="e")
+        lbl_total_ativos.grid(row=7, column=0, columnspan=2, padx=10, pady=(5, 10), sticky="e")
 
         linhas_ativos_ui = []
         
@@ -1601,15 +1736,39 @@ class AppInvest(ctk.CTk):
             ajustar_altura_scroll()
 
         btn_add_ativo = ctk.CTkButton(frame_info, text="+ Adicionar Novo Ativo", width=150, fg_color="#2980B9", command=adicionar_linha_ativo)
-        btn_add_ativo.grid(row=7, column=0, columnspan=2, padx=10, pady=(0, 10), sticky="w")
+        btn_add_ativo.grid(row=8, column=0, columnspan=2, padx=10, pady=(0, 10), sticky="w")
 
         # --- CAMPO: COMENTÁRIOS DA JANELA DE OBJETIVOS ---
-        ctk.CTkLabel(frame_info, text="Comentários / Observações:", font=("Roboto", 12, "bold")).grid(row=8, column=0, padx=10, pady=(5,0), sticky="w")
+        ctk.CTkLabel(frame_info, text="Comentários / Observações:", font=("Roboto", 12, "bold")).grid(row=9, column=0, padx=10, pady=(5,0), sticky="w")
         
-        lbl_previsao_pmt.grid(row=8, column=1, padx=10, pady=(5,0), sticky="e")
+        lbl_previsao_pmt.grid(row=9, column=1, padx=10, pady=(5,0), sticky="e")
         
         txt_comentario_obj = ctk.CTkTextbox(frame_info, height=50)
-        txt_comentario_obj.grid(row=9, column=0, columnspan=2, padx=10, pady=(0, 10), sticky="ew")
+        txt_comentario_obj.grid(row=10, column=0, columnspan=2, padx=10, pady=(0, 10), sticky="ew")
+
+        def atualizar_estatisticas_resgate(nome_obj=None):
+            nome_alvo = nome_obj or nome_preenchido
+            movimentos = self.dados.get("objetivos", {}).get(nome_alvo, {}).get("movimentos", []) if nome_alvo else []
+            stats = calcular_estatisticas_resgates(movimentos)
+            if stats["suficiente"]:
+                media_str = self.formatar_moeda(stats["media"])
+                dp_str = self.formatar_moeda(stats["desvio_padrao"])
+                lim_str = self.formatar_moeda(stats["limite_superior"])
+                k_str = f"{stats['fator_k']:.2f}".replace(".", ",")
+                texto = (
+                    f"Resgate médio: {media_str} | DP: {dp_str} (n={stats['n']})\n"
+                    f"Média + 2σ ({stats['distribuicao']}, k={k_str}): {lim_str}"
+                )
+                lbl_stats_resgate.configure(text=texto, text_color="#3498DB")
+                lbl_stats_resgate.grid(row=2, column=1, padx=10, pady=(0, 5), sticky="w")
+            elif stats["n"] > 0:
+                lbl_stats_resgate.configure(
+                    text=f"Estatística de resgates: {stats['n']}/{stats['min_amostras']} resgates (dados insuficientes)",
+                    text_color="gray",
+                )
+                lbl_stats_resgate.grid(row=2, column=1, padx=10, pady=(0, 5), sticky="w")
+            else:
+                lbl_stats_resgate.grid_remove()
 
         # --- CARREGAR DADOS DO BANCO ---
         if nome_preenchido in self.dados["objetivos"]:
@@ -1636,6 +1795,7 @@ class AppInvest(ctk.CTk):
         
         ajustar_altura_scroll()
         calcular_previsao_pmt()
+        atualizar_estatisticas_resgate()
 
         def atualizar_dict_objetivo():
             nonlocal nome_preenchido # 1. Garante que saibamos o nome antigo caso mude várias vezes
@@ -1735,6 +1895,7 @@ class AppInvest(ctk.CTk):
             tree_movs.insert("", "end", values=("x", data, desc, tipo, self.formatar_moeda(valor_exibicao), self.formatar_moeda(valor_ativo_float), self.formatar_moeda(montante_atualizado)))
             self.atualizar_tabelas_principais()
             if hasattr(self, 'ajustar_larguras_tabela'): self.ajustar_larguras_tabela(tree_movs)
+            atualizar_estatisticas_resgate(nome)
 
             ent_data.delete(0, 'end')
             ent_data.insert(0, datetime.now().strftime("%d/%m/%Y"))
